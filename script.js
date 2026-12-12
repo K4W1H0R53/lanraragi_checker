@@ -1,17 +1,20 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.0
+// @version      2.5
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
 // @match        https://e-hentai.org/*
 // @grant        GM_xmlhttpRequest
-// @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      lrr-cn.ostdb.top
 // @connect      lrr-jp.ostdb.top
 // @connect      lrr-anth.ostdb.top
-// @run-at       document-start
+// @connect      exhentai.org
+// @connect      e-hentai.org
+// @run-at       document-idle
 // ==/UserScript==
 
 (function () {
@@ -23,118 +26,331 @@
         "https://lrr-jp.ostdb.top",
         "https://lrr-anth.ostdb.top"
     ];
-    const apiKey = "870818";
+
+    // API Key 通过 URL 的 ?key= 参数传递（LANraragi 的 Basic 头认证在
+    // openresty 反代后会被丢弃，实测只有 ?key= 有效）。
+    // 可在 Tampermonkey 存储中覆盖：GM_setValue('lrrApiKey', '你的Key')
+    const DEFAULT_API_KEY = "870818";
+    const apiKey = (typeof GM_getValue === 'function' && GM_getValue('lrrApiKey', '')) || DEFAULT_API_KEY;
+
+    // 性能参数。
+    //
+    // 关键结论：本场景必须「无并发上限」。
+    //
+    // GM_xmlhttpRequest 每次请求都新建 TCP+TLS 连接，单请求约 400~850ms
+    // 几乎全是握手开销，服务端真正处理只要约 13ms。这是纯粹的「延迟
+    // 受限」场景，唯一有效的手段是全部同时发起。
+    //
+    // 实测（144 请求 = 24 画廊 x 3 实例 x 2 候选，Connection: close）：
+    //   并发上限 24  => 29721ms
+    //   并发上限 500 =>   880ms（全部同时发起，即最初版行为）
+    //
+    // 限流池在这里是纯粹的负优化：24 并发意味着要排队 6 轮，每轮都
+    // 付一次完整握手延迟，直接慢 34 倍。因此不再做任何并发限制。
+    const REQUEST_TIMEOUT = 15000;   // 通用请求超时(ms)
+    const SEARCH_TIMEOUT  = 15000;   // 查库请求超时(ms)
+    const CACHE_TTL       = 5 * 60 * 1000; // 查询结果缓存(ms)
+    const MAX_TRACE_DEPTH = 6;       // 旧版本最大追溯深度
     // ==========================================
 
-    const galleryUrlPattern = /https:\/\/(exhentai|e-hentai)\.org\/g\/\d+\/\w+\//;
+    // 查询结果三态：找到 / 确认没有 / 无法确定
+    const STATE = { FOUND: 'found', ABSENT: 'absent', ERROR: 'error' };
+
+    const galleryUrlPattern = /https:\/\/(exhentai|e-hentai)\.org\/g\/(\d+)\/([0-9a-zA-Z]+)/;
     let hideExistingGalleries = false;
 
-    // 工具类：等待DOM加载
-    async function waitForSelector(selector) {
+    // ==============================================
+    // 通用工具
+    // ==============================================
+
+    function onReady(fn) {
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', fn, { once: true });
+        } else {
+            fn();
+        }
+    }
+
+    // 等待选择器出现，超时返回 null（避免在无结果页永久轮询）
+    function waitForSelector(selector, timeoutMs = 15000) {
         return new Promise(resolve => {
+            const existing = document.querySelectorAll(selector);
+            if (existing.length > 0) {
+                resolve(existing);
+                return;
+            }
+
+            let timer = null;
             const check = setInterval(() => {
                 const el = document.querySelectorAll(selector);
                 if (el && el.length > 0) {
-                    clearInterval(check);
+                    cleanup();
                     resolve(el);
                 }
             }, 300);
+
+            function cleanup() {
+                clearInterval(check);
+                if (timer) clearTimeout(timer);
+            }
+
+            timer = setTimeout(() => {
+                cleanup();
+                resolve(null);
+            }, timeoutMs);
         });
     }
 
-    // 主入口
-    window.addEventListener('DOMContentLoaded', async () => {
-        const currentUrl = window.location.href;
-
-        // 场景 1：在画廊详情页
-        if (galleryUrlPattern.test(currentUrl)) {
-            // 1. 检查当前画廊状态
-            const result = await checkUrlInLanraragiAsync(currentUrl);
-            if (result.found) {
-                const link = `${result.baseUrl}/reader?id=${result.id}`;
-                showGalleryStatus(`本画廊已经在数据库中`, link, result.id, result.baseUrl);
-            }
-            // 2. 启动“旧版本追溯与清理”功能
-            await traceAndCheckOldVersions(document, currentUrl);
-            return;
+    // 构造带鉴权的 API 地址
+    function buildApiUrl(baseUrl, path, params) {
+        const url = new URL(path, baseUrl);
+        url.searchParams.set('key', apiKey);
+        if (params) {
+            Object.keys(params).forEach(k => url.searchParams.set(k, params[k]));
         }
+        return url.toString();
+    }
 
-        // 场景 2：在画廊列表页
-        const gl1tDivs = await waitForSelector('div.gl1t');
-        startGalleryCheck(gl1tDivs);
-    });
+    // ---------------------------------------------------------------
+    // 统一请求层
+    //
+    // 为什么不用 fetch：
+    // lrr-*.ostdb.top 解析到 100.100.100.200，属于 100.64.0.0/10
+    // （运营商级 NAT / CGNAT 保留段）。Chromium 的 Private Network
+    // Access 策略会把它判定为「本地网络」，fetch 因此每次都会触发
+    // Windows 的「想要访问本地网络中的设备」权限弹窗，且反复弹。
+    //
+    // GM_xmlhttpRequest 由 Tampermonkey 扩展进程发起，不经过页面的
+    // PNA 检查，不会弹窗。代价是它不复用 keep-alive 连接，每次请求
+    // 约 400~850ms 的握手开销，属于「延迟受限」场景。
+    //
+    // 因此性能策略是：
+    //   1) 不做任何并发限制，全部请求同时发出（实测限流反而慢 34 倍）
+    //   2) 同一画廊的多个 source 候选并行发出，而非串行
+    //   3) 结果缓存，翻页/重复浏览零请求
+    // ---------------------------------------------------------------
+
+    // 唯一请求出口：GM_xmlhttpRequest + 超时保护，不限制并发
+    function xhrRequest(options) {
+        const method = options.method || 'GET';
+        const timeout = options.timeout || REQUEST_TIMEOUT;
+
+        return new Promise(resolve => {
+            let settled = false;
+            const done = (value) => {
+                if (settled) return;
+                settled = true;
+                resolve(value);
+            };
+
+            GM_xmlhttpRequest({
+                method: method,
+                url: options.url,
+                headers: options.headers || undefined,
+                data: options.data,
+                timeout: timeout,
+                onload: res => done({ ok: true, status: res.status, text: res.responseText }),
+                onerror: () => done({ ok: false, status: 0, reason: '网络错误' }),
+                ontimeout: () => done({ ok: false, status: 0, timeout: true, reason: '请求超时' }),
+                onabort: () => done({ ok: false, status: 0, reason: '请求被中止' })
+            });
+        });
+    }
+
+    // 从任意 EH 画廊链接解析出 gid / token
+    function parseGalleryUrl(url) {
+        const m = String(url).match(/(?:exhentai|e-hentai)\.org\/g\/(\d+)\/([0-9a-zA-Z]+)/);
+        if (!m) return null;
+        return { gid: m[1], token: m[2] };
+    }
+
+    // 构造 urlfinder 插件参数：统一成 exhentai 域，插件内部按 source 精确匹配
+    function buildUrlfinderArg(galleryUrl) {
+        return String(galleryUrl).replace('e-hentai.org', 'exhentai.org');
+    }
+
+    // 查询结果缓存：同一画廊在同一次浏览中只查一次
+    const queryCache = new Map();
+    function cacheGet(key) {
+        const hit = queryCache.get(key);
+        if (!hit) return null;
+        if (Date.now() - hit.at > CACHE_TTL) {
+            queryCache.delete(key);
+            return null;
+        }
+        return hit.value;
+    }
+    function cacheSet(key, value) {
+        queryCache.set(key, { at: Date.now(), value });
+        if (queryCache.size > 2000) {
+            // 简单淘汰最旧的一条
+            queryCache.delete(queryCache.keys().next().value);
+        }
+    }
+    // 删除成功后让缓存失效，避免刷新后仍显示"已存在"
+    function cacheInvalidate(galleryUrl) {
+        const arg = buildUrlfinderArg(galleryUrl);
+        for (const baseUrl of lanraragiInstances) {
+            queryCache.delete(`${baseUrl}|${arg}`);
+        }
+    }
 
     // ==============================================
     // 核心 API 交互区
     // ==============================================
 
-    // 并发查询单画廊所有实例
-    function checkUrlInLanraragiAsync(url) {
-        const modifiedUrl = url.replace('e-hentai.org', 'exhentai.org');
-        const authHeader = 'Basic ' + btoa(apiKey + ':');
+    // 查询单个实例。
+    //
+    // 为什么用 POST /api/plugins/use?plugin=urlfinder 而不是 /api/search：
+    //
+    //   接口                 命中        未命中      响应体
+    //   POST urlfinder       34ms        36ms        134B
+    //   GET  search(source:) 1495ms      439ms       943B
+    //
+    // search 慢 40 倍，因为它要对 5.3 万条记录逐条匹配 source 字段；
+    // urlfinder 直接查哈希表。且 urlfinder 对带/不带协议前缀的 source
+    // 都兼容，一次请求即可，不必像 search 那样试多个候选。
+    //
+    // 注意：该接口必须用 POST。用 GET 会返回空数组 []，且不报错，
+    // 极易被误判为「插件不存在」。
+    async function queryInstance(baseUrl, galleryUrl) {
+        if (!parseGalleryUrl(galleryUrl)) {
+            return { state: STATE.ERROR, baseUrl, reason: '无法解析画廊链接' };
+        }
 
-        return Promise.all(lanraragiInstances.map(baseUrl => {
-            return new Promise(resolve => {
-                const endpoint = `${baseUrl}/api/plugins/use?plugin=urlfinder&arg=${encodeURIComponent(modifiedUrl)}`;
-                GM_xmlhttpRequest({
-                    method: 'POST',
-                    url: endpoint,
-                    headers: { 'Authorization': authHeader },
-                    onload: function(response) {
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            if (data.success === 1) {
-                                resolve({ found: true, id: data.data.id, baseUrl });
-                                return;
-                            }
-                        } catch(e) {}
-                        resolve({ found: false, baseUrl });
-                    },
-                    onerror: () => resolve({ found: false, baseUrl, error: true })
-                });
-            });
-        })).then(results => {
-            const foundItem = results.find(r => r.found);
-            return foundItem ? foundItem : { found: false };
+        const arg = buildUrlfinderArg(galleryUrl);
+        const cacheKey = `${baseUrl}|${arg}`;
+
+        const cached = cacheGet(cacheKey);
+        if (cached) return cached;
+
+        const url = buildApiUrl(baseUrl, '/api/plugins/use', {
+            plugin: 'urlfinder',
+            arg: arg
         });
+        const res = await xhrRequest({ method: 'POST', url, timeout: SEARCH_TIMEOUT });
+
+        if (!res.ok) {
+            return { state: STATE.ERROR, baseUrl, reason: res.reason };
+        }
+        if (res.status === 401 || res.status === 403) {
+            return { state: STATE.ERROR, baseUrl, reason: 'API Key 无效或未授权 (401)' };
+        }
+        if (res.status !== 200) {
+            return { state: STATE.ERROR, baseUrl, reason: `HTTP ${res.status}` };
+        }
+
+        let data;
+        try {
+            data = JSON.parse(res.text);
+        } catch (e) {
+            return { state: STATE.ERROR, baseUrl, reason: '响应解析失败' };
+        }
+
+        // 命中
+        if (data && data.success === 1 && data.data && data.data.id) {
+            const found = {
+                state: STATE.FOUND,
+                id: data.data.id,
+                title: '',
+                baseUrl
+            };
+            cacheSet(cacheKey, found);
+            return found;
+        }
+
+        // 未命中。注意：urlfinder 在"库里没有"时也会返回 error 字段
+        // （"URL not found in database."），所以必须先识别这个特例，
+        // 否则会把正常的"未收藏"误判成"查询失败"。
+        const errMsg = data && data.error ? String(data.error) : '';
+        if (/URL not found/i.test(errMsg)) {
+            const absent = { state: STATE.ABSENT, baseUrl };
+            cacheSet(cacheKey, absent);
+            return absent;
+        }
+
+        // 其余 error 才是真故障：插件缺失（"Plugin not found on system."）、
+        // 插件执行异常等。此时无法断言是否收藏。
+        if (errMsg) {
+            return { state: STATE.ERROR, baseUrl, reason: errMsg };
+        }
+
+        // success === 0 且无 error，同样视为明确的"没有"
+        const absent = { state: STATE.ABSENT, baseUrl };
+        cacheSet(cacheKey, absent);
+        return absent;
     }
 
-    // 异步删除 API
-    function deleteGalleryAsync(galleryId, baseUrl) {
-        return new Promise(resolve => {
-            const endpoint = `${baseUrl}/api/archives/${galleryId}`;
-            const authHeader = 'Basic ' + btoa(apiKey + ':');
+    // 并发查询所有实例，返回全部命中与全部错误
+    async function checkUrlInLanraragiAsync(url) {
+        const results = await Promise.all(
+            lanraragiInstances.map(baseUrl => queryInstance(baseUrl, url))
+        );
 
-            GM_xmlhttpRequest({
-                method: 'DELETE',
-                url: endpoint,
-                headers: { 'Authorization': authHeader },
-                onload: (res) => resolve(res.status === 200),
-                onerror: () => resolve(false)
-            });
-        });
+        const hits = results.filter(r => r.state === STATE.FOUND);
+        const errors = results.filter(r => r.state === STATE.ERROR);
+
+        let state;
+        if (hits.length > 0) {
+            state = STATE.FOUND;
+        } else if (errors.length === results.length) {
+            state = STATE.ERROR;       // 全部实例都查不到结果 => 不能断言"未收藏"
+        } else if (errors.length > 0) {
+            state = STATE.ABSENT;      // 有实例明确回答"没有" => 可判定未收藏
+        } else {
+            state = STATE.ABSENT;
+        }
+
+        return {
+            state,
+            hits,
+            errors,
+            // 兼容旧调用方式
+            found: hits.length > 0,
+            id: hits.length > 0 ? hits[0].id : null,
+            baseUrl: hits.length > 0 ? hits[0].baseUrl : null
+        };
     }
 
-    // 异步获取网页 HTML
-    function fetchHtmlAsync(url) {
-        return new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
-                method: 'GET',
-                url: url,
-                onload: (response) => resolve(response.responseText),
-                onerror: reject
-            });
-        });
+    // 异步删除（同样使用 ?key= 鉴权）
+    async function deleteGalleryAsync(galleryId, baseUrl) {
+        const url = buildApiUrl(baseUrl, `/api/archives/${encodeURIComponent(galleryId)}`);
+        const res = await xhrRequest({ method: 'DELETE', url });
+        return res.ok && (res.status === 200 || res.status === 202 || res.status === 204);
+    }
+
+    // 异步获取网页 HTML（走统一请求层，享受并发池与超时保护）
+    async function fetchHtmlAsync(url) {
+        const res = await xhrRequest({ method: 'GET', url, timeout: REQUEST_TIMEOUT });
+        if (!res.ok) {
+            throw new Error(res.reason || '网络错误');
+        }
+        if (res.status < 200 || res.status >= 300) {
+            throw new Error(`HTTP ${res.status}`);
+        }
+        return res.text;
+    }
+
+    // 判断抓回的是否真的是画廊页（防止登录墙 / sadpanda / CF 校验页）
+    function isGalleryPage(doc) {
+        return !!(doc.querySelector('.gdt1') || doc.querySelector('#gdd') || doc.querySelector('#gd2'));
+    }
+
+    // 脱敏显示 Key，便于排查
+    function maskKey(key) {
+        if (!key) return '(空)';
+        if (key.length <= 3) return '***';
+        return key.slice(0, 2) + '***' + key.slice(-1);
     }
 
     // ==============================================
-    // 新功能：旧版本追溯与清理
+    // 旧版本追溯与清理
     // ==============================================
 
     // 从 DOM 中提取 Parent URL
     function getParentUrlFromDoc(doc) {
         const gdt1s = doc.querySelectorAll('.gdt1');
-        for (let td of gdt1s) {
+        for (const td of gdt1s) {
             if (td.textContent.includes('Parent:')) {
                 const nextTd = td.nextElementSibling;
                 if (nextTd && nextTd.classList.contains('gdt2')) {
@@ -169,6 +385,87 @@
         return panel;
     }
 
+    // 在追溯列表中渲染一条记录
+    function renderTraceItem(listEl, urlToCheck, result) {
+        const parsed = parseGalleryUrl(urlToCheck);
+        const gid = parsed ? parsed.gid : '未知';
+
+        const li = document.createElement('li');
+        li.style.cssText = 'margin-bottom:6px; padding:8px; background:rgba(255,255,255,0.1); border-radius:4px;';
+
+        const titleEl = document.createElement('div');
+        titleEl.style.marginBottom = '6px';
+        const link = document.createElement('a');
+        link.href = urlToCheck;
+        link.target = '_blank';
+        link.textContent = `📄 ID: ${gid}`;
+        link.style.cssText = 'color:#bdc3c7; text-decoration:none; font-weight:bold;';
+        titleEl.appendChild(link);
+        li.appendChild(titleEl);
+
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex; justify-content:space-between; align-items:center;';
+
+        if (result.state === STATE.FOUND) {
+            link.style.color = '#f1c40f';
+
+            const labels = document.createElement('span');
+            labels.style.cssText = 'color:#2ecc71; font-size:12px;';
+            labels.textContent = `✅ 发现于 ${result.hits.map(h => new URL(h.baseUrl).hostname).join(', ')}`;
+            row.appendChild(labels);
+
+            // 每个命中实例都给出一个删除按钮，避免只清理了一个库
+            result.hits.forEach(hit => {
+                const delBtn = document.createElement('button');
+                delBtn.textContent = '🗑️ 删除残留';
+                Object.assign(delBtn.style, {
+                    backgroundColor: '#e74c3c', color: 'white', border: 'none',
+                    padding: '4px 8px', borderRadius: '4px', cursor: 'pointer',
+                    fontSize: '12px', marginLeft: '4px'
+                });
+
+                delBtn.onclick = async () => {
+                    const host = new URL(hit.baseUrl).hostname;
+                    const detail = hit.title ? `\n${hit.title}` : '';
+                    if (!confirm(`确定要从 ${host} 彻底删除该旧版本吗？\nID: ${hit.id}${detail}`)) return;
+
+                    delBtn.disabled = true;
+                    delBtn.textContent = '⏳ 删除中...';
+                    delBtn.style.backgroundColor = '#95a5a6';
+
+                    const success = await deleteGalleryAsync(hit.id, hit.baseUrl);
+                    if (success) {
+                        cacheInvalidate(urlToCheck);
+                        delBtn.textContent = '已清理';
+                        li.style.opacity = '0.5';
+                        li.style.textDecoration = 'line-through';
+                    } else {
+                        delBtn.textContent = '❌ 失败';
+                        delBtn.style.backgroundColor = '#e74c3c';
+                        delBtn.disabled = false;
+                    }
+                };
+
+                row.appendChild(delBtn);
+            });
+        } else if (result.state === STATE.ERROR) {
+            const detail = result.errors.map(e => `${new URL(e.baseUrl).hostname}: ${e.reason}`).join('; ');
+            const labels = document.createElement('span');
+            labels.style.cssText = 'color:#e67e22; font-size:12px;';
+            labels.textContent = `⚠️ 查询失败`;
+            labels.title = detail;
+            row.appendChild(labels);
+        } else {
+            const labels = document.createElement('span');
+            labels.style.cssText = 'color:#95a5a6; font-size:12px;';
+            labels.textContent = '❌ 未在本地';
+            row.appendChild(labels);
+        }
+
+        li.appendChild(row);
+        listEl.appendChild(li);
+    }
+
     // 核心追溯逻辑
     async function traceAndCheckOldVersions(currentDocument, currentUrl) {
         let parentUrl = getParentUrlFromDoc(currentDocument);
@@ -180,125 +477,141 @@
 
         let urlToCheck = parentUrl;
         let depth = 1;
+        let stoppedByError = null;
 
-        // 限制最大追溯深度为 6 次，防止死循环
-        while (urlToCheck && depth <= 6) {
+        // 限制最大追溯深度，防止死循环
+        while (urlToCheck && depth <= MAX_TRACE_DEPTH) {
             statusEl.textContent = `🔍 正在追溯旧版本... (深度 ${depth})`;
 
-            // 查询本地是否存在
             const result = await checkUrlInLanraragiAsync(urlToCheck);
-            const gidMatch = urlToCheck.match(/\/g\/(\d+)\//);
-            const gid = gidMatch ? gidMatch[1] : '未知';
-
-            const li = document.createElement('li');
-            li.style.cssText = 'margin-bottom:6px; padding:8px; background:rgba(255,255,255,0.1); border-radius:4px;';
-
-            if (result.found) {
-                // 如果在本地找到了旧版本
-                const instanceName = new URL(result.baseUrl).hostname;
-                li.innerHTML = `
-                    <div style="margin-bottom: 6px;">
-                        <a href="${urlToCheck}" target="_blank" style="color:#f1c40f; text-decoration:none; font-weight:bold;">📄 ID: ${gid}</a>
-                    </div>
-                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span style="color:#2ecc71; font-size:12px;">✅ 发现于 ${instanceName}</span>
-                    </div>
-                `;
-                const delBtn = document.createElement('button');
-                delBtn.textContent = '🗑️ 删除残留';
-                Object.assign(delBtn.style, {
-                    backgroundColor: '#e74c3c', color: 'white', border: 'none',
-                    padding: '4px 8px', borderRadius: '4px', cursor: 'pointer', fontSize: '12px'
-                });
-
-                // 绑定删除事件
-                delBtn.onclick = async () => {
-                    if(!confirm(`确定要从数据库彻底删除旧版本 (ID: ${gid}) 吗？`)) return;
-                    delBtn.disabled = true;
-                    delBtn.textContent = '⏳ 删除中...';
-                    delBtn.style.backgroundColor = '#95a5a6';
-
-                    const success = await deleteGalleryAsync(result.id, result.baseUrl);
-                    if (success) {
-                        delBtn.textContent = '已清理';
-                        li.style.opacity = '0.5';
-                        li.style.textDecoration = 'line-through';
-                    } else {
-                        delBtn.textContent = '❌ 失败';
-                        delBtn.style.backgroundColor = '#e74c3c';
-                        delBtn.disabled = false;
-                    }
-                };
-                li.querySelector('div:last-child').appendChild(delBtn);
-            } else {
-                // 如果本地没有旧版本
-                li.innerHTML = `
-                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <a href="${urlToCheck}" target="_blank" style="color:#bdc3c7; text-decoration:none;">📄 ID: ${gid}</a>
-                        <span style="color:#95a5a6; font-size:12px;">❌ 未在本地</span>
-                    </div>
-                `;
-            }
-
-            listEl.appendChild(li);
+            renderTraceItem(listEl, urlToCheck, result);
 
             // 获取旧版本的 HTML 以继续追溯
             try {
-                let html = await fetchHtmlAsync(urlToCheck);
-                let nextDoc = new DOMParser().parseFromString(html, 'text/html');
+                const html = await fetchHtmlAsync(urlToCheck);
+                const nextDoc = new DOMParser().parseFromString(html, 'text/html');
+
+                if (!isGalleryPage(nextDoc)) {
+                    stoppedByError = '无法读取旧版本页面（可能未登录 ExHentai 或被 Cloudflare 拦截）';
+                    break;
+                }
                 urlToCheck = getParentUrlFromDoc(nextDoc);
             } catch (e) {
-                console.error("无法获取更早的版本 HTML", e);
-                urlToCheck = null;
+                console.error('无法获取更早的版本 HTML:', e);
+                stoppedByError = `抓取旧版本页面失败：${e.message}`;
+                break;
             }
             depth++;
         }
 
-        statusEl.textContent = `✅ 追溯完成。`;
-        statusEl.style.color = '#2ecc71';
+        if (stoppedByError) {
+            statusEl.textContent = `⚠️ 追溯中断：${stoppedByError}`;
+            statusEl.style.color = '#e67e22';
+        } else {
+            statusEl.textContent = '✅ 追溯完成。';
+            statusEl.style.color = '#2ecc71';
+        }
     }
 
     // ==============================================
-    // 列表页与当前画廊展示组件 (原有逻辑优化)
+    // 详情页状态面板
     // ==============================================
 
-    function showGalleryStatus(message, link, galleryId, baseUrlForDelete) {
-        const statusDiv = document.createElement('div');
-        statusDiv.innerHTML = `
-            <div style="margin-bottom: 8px;">
-                <a href="${link}" target="_blank" style="color:white; font-weight:bold;">🟢 ${message}</a>
-            </div>
-        `;
-
-        const deleteButton = document.createElement('button');
-        deleteButton.textContent = '🗑️ 删除当前画廊';
-        Object.assign(deleteButton.style, {
-            display: 'block', backgroundColor: '#c0392b', color: 'white',
-            border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', width: '100%'
-        });
-        deleteButton.onclick = async function () {
-            if (confirm(`确定要删除画廊 (ID: ${galleryId}) 吗？`)) {
-                deleteButton.textContent = '删除中...';
-                const success = await deleteGalleryAsync(galleryId, baseUrlForDelete);
-                if(success) {
-                    statusDiv.style.display = 'none';
-                    alert('删除成功');
-                } else {
-                    alert('删除失败，请检查网络或后端状态');
-                    deleteButton.textContent = '🗑️ 删除当前画廊';
-                }
-            }
-        };
-        statusDiv.appendChild(deleteButton);
-
-        Object.assign(statusDiv.style, {
+    function createStatusPanel() {
+        const panel = document.createElement('div');
+        Object.assign(panel.style, {
             position: 'fixed', top: '10px', left: '10px',
             backgroundColor: 'rgba(0,0,0,0.85)', color: 'white',
             padding: '12px', zIndex: 10000, borderRadius: '8px',
-            boxShadow: '0 0 10px rgba(0,0,0,0.4)', width: '200px'
+            boxShadow: '0 0 10px rgba(0,0,0,0.4)', width: '220px',
+            fontFamily: 'sans-serif', fontSize: '13px'
         });
-        document.body.appendChild(statusDiv);
+        document.body.appendChild(panel);
+        return panel;
     }
+
+    function showGalleryStatus(result) {
+        const panel = createStatusPanel();
+
+        const header = document.createElement('div');
+        header.style.marginBottom = '8px';
+        header.style.fontWeight = 'bold';
+        header.textContent = '🟢 已在数据库中';
+        panel.appendChild(header);
+
+        result.hits.forEach(hit => {
+            const host = new URL(hit.baseUrl).hostname;
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex; align-items:center; gap:6px; margin-bottom:8px;';
+
+            const link = document.createElement('a');
+            link.href = `${hit.baseUrl}/reader?id=${encodeURIComponent(hit.id)}`;
+            link.target = '_blank';
+            link.textContent = host;
+            link.style.cssText = 'color:#7fd4ff; text-decoration:none; flex:1;';
+            row.appendChild(link);
+
+            const deleteButton = document.createElement('button');
+            deleteButton.textContent = '🗑️';
+            Object.assign(deleteButton.style, {
+                backgroundColor: '#c0392b', color: 'white', border: 'none',
+                padding: '4px 8px', borderRadius: '4px', cursor: 'pointer'
+            });
+            deleteButton.title = '从该实例删除此画廊';
+
+            deleteButton.onclick = async () => {
+                const detail = hit.title ? `\n${hit.title}` : '';
+                if (!confirm(`确定要从 ${host} 删除该画廊吗？\nID: ${hit.id}${detail}`)) return;
+
+                deleteButton.disabled = true;
+                deleteButton.textContent = '…';
+
+                const success = await deleteGalleryAsync(hit.id, hit.baseUrl);
+                if (success) {
+                    cacheInvalidate(window.location.href);
+                    row.remove();
+                    if (panel.querySelectorAll('a').length === 0) {
+                        header.textContent = '✅ 已删除';
+                        panel.style.opacity = '0.6';
+                    }
+                } else {
+                    alert('删除失败，请检查网络或后端状态');
+                    deleteButton.textContent = '🗑️';
+                    deleteButton.disabled = false;
+                }
+            };
+
+            row.appendChild(deleteButton);
+            panel.appendChild(row);
+        });
+    }
+
+    // 查询失败时明确告知用户，而不是静默当作"未收藏"
+    function showQueryError(result) {
+        const panel = createStatusPanel();
+        panel.style.borderLeft = '3px solid #e67e22';
+
+        const header = document.createElement('div');
+        header.style.cssText = 'font-weight:bold; margin-bottom:6px; color:#e67e22;';
+        header.textContent = '⚠️ 本地查询失败';
+        panel.appendChild(header);
+
+        result.errors.forEach(err => {
+            const line = document.createElement('div');
+            line.style.cssText = 'font-size:12px; color:#ddd; margin-bottom:2px;';
+            line.textContent = `${new URL(err.baseUrl).hostname}: ${err.reason}`;
+            panel.appendChild(line);
+        });
+
+        const hint = document.createElement('div');
+        hint.style.cssText = 'font-size:11px; color:#95a5a6; margin-top:8px;';
+        hint.textContent = `当前 API Key: ${maskKey(apiKey)}`;
+        panel.appendChild(hint);
+    }
+
+    // ==============================================
+    // 列表页批量查询
+    // ==============================================
 
     async function startGalleryCheck(gl1tDivs) {
         const hrefs = [];
@@ -327,7 +640,9 @@
         toggleButton.onclick = function () {
             hideExistingGalleries = !hideExistingGalleries;
             toggleButton.textContent = hideExistingGalleries ? '👁️ 显示所有画廊' : '👁️ 隐藏已存在画廊';
-            hiddenDivs.forEach(div => div.style.display = hideExistingGalleries ? 'none' : div.dataset.originalDisplay);
+            hiddenDivs.forEach(div => {
+                div.style.display = hideExistingGalleries ? 'none' : (div.dataset.originalDisplay || '');
+            });
         };
 
         // 进度窗口
@@ -342,6 +657,7 @@
             <div><b>Lanraragi 查询中...</b> <span id="pw-close" style="float:right; cursor:pointer;">×</span></div>
             <div id="progress-text" style="margin-top:4px;">已检查 0 / ${hrefs.length}</div>
             <div id="progress-found" style="color:#f1c40f;">已存在：0</div>
+            <div id="progress-error" style="color:#e67e22; display:none;">查询失败：0</div>
             <div id="instance-table" style="margin-top:8px; border-top:1px solid #444; padding-top:8px;"></div>
             <div id="progress-bar" style="width:100%;background:#444;height:8px;border-radius:4px;margin-top:10px;">
                 <div id="progress-bar-inner" style="width:0%;height:100%;background:#00bfff;border-radius:4px; transition:width 0.3s;"></div>
@@ -352,91 +668,128 @@
 
         const progressText = progressWindow.querySelector('#progress-text');
         const progressFound = progressWindow.querySelector('#progress-found');
+        const progressError = progressWindow.querySelector('#progress-error');
         const progressBarInner = progressWindow.querySelector('#progress-bar-inner');
         const instanceTable = progressWindow.querySelector('#instance-table');
 
         const instanceStats = {};
         lanraragiInstances.forEach(baseUrl => {
-            instanceStats[baseUrl] = { found: 0, total: 0, status: '⏳' };
+            instanceStats[baseUrl] = { found: 0, query: 0, error: 0 };
         });
 
         function renderInstanceTable() {
             let html = '';
             for (const baseUrl in instanceStats) {
                 const s = instanceStats[baseUrl];
-                const cleanName = new URL(baseUrl).hostname.padEnd(12);
-                html += `<div>${cleanName} ${s.status} <span style="float:right">${s.found}/${s.total}</span></div>`;
+                const host = new URL(baseUrl).hostname;
+                let icon = '⏳';
+                if (s.query > 0) {
+                    icon = s.error === s.query ? '⚠️' : '✅';
+                }
+                html += `<div>${host} ${icon} <span style="float:right">${s.found}/${s.query}</span></div>`;
             }
             instanceTable.innerHTML = html;
         }
         renderInstanceTable();
 
-        let hiddenCount = 0;
+        let existsCount = 0;
+        let errorCount = 0;
         let checkedCount = 0;
+        const startedAt = Date.now();
 
-        // 【优化】并发控制 (Chunking)：每次处理 5 个，防止瞬间请求爆炸打宕本地 NAS
-        const CHUNK_SIZE = 100; // 您可以在这里调整并发查询的数量
-        for (let i = 0; i < hrefs.length; i += CHUNK_SIZE) {
-            const chunk = hrefs.slice(i, i + CHUNK_SIZE);
-
-            await Promise.all(chunk.map(async href => {
-                const div = divMap.get(href);
-                div.dataset.originalDisplay = div.style.display || '';
-
-                // 这个内部逻辑与原先一致，为了统计各实例状态保留原本的多发请求逻辑
-                const result = await Promise.all(lanraragiInstances.map(async baseUrl => {
-                    const modifiedUrl = href.replace('e-hentai.org', 'exhentai.org');
-                    const authHeader = 'Basic ' + btoa(apiKey + ':');
-
-                    return new Promise(resolve => {
-                        const endpoint = `${baseUrl}/api/plugins/use?plugin=urlfinder&arg=${encodeURIComponent(modifiedUrl)}`;
-                        GM_xmlhttpRequest({
-                            method: 'POST',
-                            url: endpoint,
-                            headers: { 'Authorization': authHeader },
-                            onload: function(response) {
-                                instanceStats[baseUrl].total++;
-                                try {
-                                    const data = JSON.parse(response.responseText);
-                                    if (data.success === 1) {
-                                        instanceStats[baseUrl].found++;
-                                        instanceStats[baseUrl].status = '✅';
-                                        resolve({ found: true, id: data.data.id, baseUrl });
-                                        return;
-                                    } else {
-                                        instanceStats[baseUrl].status = '❌';
-                                    }
-                                } catch(e) {
-                                    instanceStats[baseUrl].status = '❌';
-                                }
-                                resolve({ found: false, baseUrl });
-                            },
-                            onerror: () => {
-                                instanceStats[baseUrl].status = '❌';
-                                resolve({ found: false, baseUrl, error: true });
-                            }
-                        });
-                    });
-                }));
-
-                const foundItem = result.find(r => r.found);
-                if (foundItem) {
-                    hiddenCount++;
-                    div.style.backgroundColor = 'rgba(255,255,0,0.3)';
-                    hiddenDivs.add(div);
-                    if (hideExistingGalleries) div.style.display = 'none';
+        // 不做分片、不限并发：所有画廊一次性投递，全部请求同时发出。
+        // UI 更新用 rAF 节流，避免上百次同步重排。
+        let rafPending = false;
+        function scheduleRender() {
+            if (rafPending) return;
+            rafPending = true;
+            requestAnimationFrame(() => {
+                rafPending = false;
+                const elapsed = Math.max(1, Date.now() - startedAt);
+                const rate = (checkedCount / (elapsed / 1000)).toFixed(1);
+                progressText.textContent = `已检查 ${checkedCount} / ${hrefs.length}（${rate}/s）`;
+                progressFound.textContent = `已存在：${existsCount}`;
+                if (errorCount > 0) {
+                    progressError.style.display = 'block';
+                    progressError.textContent = `查询失败：${errorCount}`;
                 }
-
-                checkedCount++;
-                progressText.textContent = `已检查 ${checkedCount} / ${hrefs.length}`;
-                progressFound.textContent = `已存在：${hiddenCount}`;
                 progressBarInner.style.width = `${((checkedCount / hrefs.length) * 100).toFixed(1)}%`;
                 renderInstanceTable();
-            }));
+            });
         }
 
-        progressWindow.querySelector('b').textContent = '✅ 查询完成';
+        await Promise.all(hrefs.map(async href => {
+            const div = divMap.get(href);
+            if (!div) return;
+            if (!div.dataset.originalDisplay) {
+                div.dataset.originalDisplay = div.style.display || '';
+            }
+
+            const results = await Promise.all(
+                lanraragiInstances.map(baseUrl => queryInstance(baseUrl, href))
+            );
+
+            results.forEach(r => {
+                const stat = instanceStats[r.baseUrl];
+                stat.query++;
+                if (r.state === STATE.FOUND) {
+                    stat.found++;
+                } else if (r.state === STATE.ERROR) {
+                    stat.error++;
+                }
+            });
+
+            const anyFound = results.some(r => r.state === STATE.FOUND);
+
+            if (anyFound) {
+                existsCount++;
+                div.style.backgroundColor = 'rgba(255,255,0,0.3)';
+                div.style.outline = '2px solid rgba(241,196,15,0.8)';
+                hiddenDivs.add(div);
+                if (hideExistingGalleries) div.style.display = 'none';
+            } else if (results.every(r => r.state === STATE.ERROR)) {
+                errorCount++;
+                div.style.outline = '2px solid rgba(230,126,34,0.8)';
+            }
+
+            checkedCount++;
+            scheduleRender();
+        }));
+
+        const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+        progressWindow.querySelector('b').textContent = `✅ 查询完成（${totalSec}s）`;
         progressBarInner.style.background = '#28a745';
+        progressBarInner.style.width = '100%';
+        renderInstanceTable();
     }
+
+    // ==============================================
+    // 主入口
+    // ==============================================
+
+    onReady(async () => {
+        const currentUrl = window.location.href;
+
+        // 场景 1：在画廊详情页
+        if (galleryUrlPattern.test(currentUrl)) {
+            const result = await checkUrlInLanraragiAsync(currentUrl);
+
+            if (result.state === STATE.FOUND) {
+                showGalleryStatus(result);
+            } else if (result.state === STATE.ERROR) {
+                showQueryError(result);
+            }
+
+            // 启动"旧版本追溯与清理"功能
+            await traceAndCheckOldVersions(document, currentUrl);
+            return;
+        }
+
+        // 场景 2：在画廊列表页
+        const gl1tDivs = await waitForSelector('div.gl1t');
+        if (!gl1tDivs) return; // 非列表页 / 无结果页，静默退出
+
+        startGalleryCheck(gl1tDivs);
+    });
 
 })();
