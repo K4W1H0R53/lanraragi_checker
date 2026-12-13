@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.10
+// @version      2.11
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -634,6 +634,10 @@
             const cell = document.createElement('td');
             cell.className = 'gdt2';
             cell.style.verticalAlign = 'top';
+            // EH 的值单元格很窄且可能禁止换行，长条目会溢出到右侧标签区。
+            // 显式允许在单元格内换行，避免撑宽表格 / 越界。
+            cell.style.whiteSpace = 'normal';
+            cell.style.overflowWrap = 'anywhere';
             row.appendChild(label);
             row.appendChild(cell);
 
@@ -676,14 +680,14 @@
         const gid = parsed ? parsed.gid : '未知';
 
         const row = document.createElement('div');
-        row.style.cssText = 'margin:2px 0;';
+        row.style.cssText = 'margin:2px 0; white-space:normal; line-height:1.5;';
 
         const link = document.createElement('a');
         link.href = urlToCheck;
         link.target = '_blank';
         link.textContent = `ID: ${gid}`;
         link.title = urlToCheck;
-        link.style.cssText = 'color:#3b6ea5; text-decoration:none;';
+        link.style.cssText = 'color:#3b6ea5; text-decoration:none; white-space:nowrap;';
         row.appendChild(link);
 
         const gap = document.createElement('span');
@@ -891,6 +895,8 @@
             const cell = document.createElement('td');
             cell.className = 'gdt2';
             cell.style.verticalAlign = 'top';
+            cell.style.whiteSpace = 'normal';
+            cell.style.overflowWrap = 'anywhere';
             cell.appendChild(value);
             row.appendChild(label);
             row.appendChild(cell);
