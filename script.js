@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.5
+// @version      2.6
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -27,15 +27,26 @@
         "https://lrr-anth.ostdb.top"
     ];
 
-    // API Key 通过 URL 的 ?key= 参数传递（LANraragi 的 Basic 头认证在
-    // openresty 反代后会被丢弃，实测只有 ?key= 有效）。
-    // 可在 Tampermonkey 存储中覆盖：GM_setValue('lrrApiKey', '你的Key')
-    const DEFAULT_API_KEY = "870818";
-    const apiKey = (typeof GM_getValue === 'function' && GM_getValue('lrrApiKey', '')) || DEFAULT_API_KEY;
+    // API Key 不再硬编码在源码里：仓库是公开的，写死 Key 等于把库的
+    // 查询乃至删除权限一起公开。首次运行会弹出配置面板要求填写，
+    // 保存在 Tampermonkey 存储（GM_setValue('lrrApiKey', ...)）中，
+    // 之后可通过左下角 ⚙ 按钮随时修改。
+    //
+    // 鉴权方式沿用 ?key= 查询参数：LANraragi 的 Basic 头在 openresty
+    // 反代后会被丢弃，实测只有 ?key= 有效。
+    const STORAGE_KEY_APIKEY = 'lrrApiKey';
+    function readStoredApiKey() {
+        try {
+            return (typeof GM_getValue === 'function' && GM_getValue(STORAGE_KEY_APIKEY, '')) || '';
+        } catch (e) {
+            return '';
+        }
+    }
+    let apiKey = readStoredApiKey();
 
     // 性能参数。
     //
-    // 关键结论：本场景必须「无并发上限」。
+    // 关键结论：本场景必须「接近无并发上限」。
     //
     // GM_xmlhttpRequest 每次请求都新建 TCP+TLS 连接，单请求约 400~850ms
     // 几乎全是握手开销，服务端真正处理只要约 13ms。这是纯粹的「延迟
@@ -46,11 +57,17 @@
     //   并发上限 500 =>   880ms（全部同时发起，即最初版行为）
     //
     // 限流池在这里是纯粹的负优化：24 并发意味着要排队 6 轮，每轮都
-    // 付一次完整握手延迟，直接慢 34 倍。因此不再做任何并发限制。
+    // 付一次完整握手延迟，直接慢 34 倍。因此日常场景不设限。
+    //
+    // 但完全不设上限在「每页 100+ 项」或跨页合并类脚本下会一次性打出
+    // 上千个连接，可能撞上扩展/反代的连接数上限。故保留一个远高于
+    // 正常页面的闸门作为兜底：普通列表页（<150 请求）行为与不限并发
+    // 完全一致，只有极端大页才会排队。
     const REQUEST_TIMEOUT = 15000;   // 通用请求超时(ms)
     const SEARCH_TIMEOUT  = 15000;   // 查库请求超时(ms)
     const CACHE_TTL       = 5 * 60 * 1000; // 查询结果缓存(ms)
     const MAX_TRACE_DEPTH = 6;       // 旧版本最大追溯深度
+    const MAX_CONCURRENCY = 150;     // 全局在途请求上限(兜底，非日常限流)
     // ==========================================
 
     // 查询结果三态：找到 / 确认没有 / 无法确定
@@ -125,21 +142,44 @@
     // 约 400~850ms 的握手开销，属于「延迟受限」场景。
     //
     // 因此性能策略是：
-    //   1) 不做任何并发限制，全部请求同时发出（实测限流反而慢 34 倍）
+    //   1) 日常不设并发限制，全部请求同时发出（实测限流反而慢 34 倍）；
+    //      仅保留 MAX_CONCURRENCY 作为极端大页的兜底闸门
     //   2) 同一画廊的多个 source 候选并行发出，而非串行
-    //   3) 结果缓存，翻页/重复浏览零请求
+    //   3) 结果缓存持久化到 GM 存储，翻页/重复浏览零请求
     // ---------------------------------------------------------------
 
-    // 唯一请求出口：GM_xmlhttpRequest + 超时保护，不限制并发
+    // 全局并发闸门：在途请求超过 MAX_CONCURRENCY 时排队。
+    // 普通列表页远达不到上限，行为与「不限并发」一致。
+    let inFlight = 0;
+    const waitQueue = [];
+    function acquireSlot() {
+        if (inFlight < MAX_CONCURRENCY) {
+            inFlight++;
+            return Promise.resolve();
+        }
+        return new Promise(resolve => waitQueue.push(resolve));
+    }
+    function releaseSlot() {
+        const next = waitQueue.shift();
+        if (next) {
+            // 让出槽位给队首，保持 inFlight 不变
+            next();
+        } else {
+            inFlight--;
+        }
+    }
+
+    // 唯一请求出口：GM_xmlhttpRequest + 超时保护 + 并发闸门
     function xhrRequest(options) {
         const method = options.method || 'GET';
         const timeout = options.timeout || REQUEST_TIMEOUT;
 
-        return new Promise(resolve => {
+        return acquireSlot().then(() => new Promise(resolve => {
             let settled = false;
             const done = (value) => {
                 if (settled) return;
                 settled = true;
+                releaseSlot();
                 resolve(value);
             };
 
@@ -154,7 +194,7 @@
                 ontimeout: () => done({ ok: false, status: 0, timeout: true, reason: '请求超时' }),
                 onabort: () => done({ ok: false, status: 0, reason: '请求被中止' })
             });
-        });
+        }));
     }
 
     // 从任意 EH 画廊链接解析出 gid / token
@@ -169,8 +209,49 @@
         return String(galleryUrl).replace('e-hentai.org', 'exhentai.org');
     }
 
-    // 查询结果缓存：同一画廊在同一次浏览中只查一次
+    // 查询结果缓存：持久化到 GM 存储，翻页/重复浏览零请求。
+    //
+    // 之前的实现是纯内存 Map，但 EH 翻页是整页刷新，脚本重载后缓存
+    // 即清空，注释里承诺的「翻页零请求」从未兑现。这里改为读写
+    // GM_setValue/GM_getValue，并对旧条目做 TTL 淘汰。
+    const STORAGE_KEY_CACHE = 'lrrQueryCache';
     const queryCache = new Map();
+    let cachePersistTimer = null;
+
+    function loadPersistedCache() {
+        try {
+            if (typeof GM_getValue !== 'function') return;
+            const raw = GM_getValue(STORAGE_KEY_CACHE, null);
+            if (!raw) return;
+            const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            const now = Date.now();
+            for (const key in obj) {
+                const entry = obj[key];
+                if (entry && entry.at && (now - entry.at) <= CACHE_TTL) {
+                    queryCache.set(key, entry);
+                }
+            }
+        } catch (e) {
+            // 缓存损坏不应影响主流程，直接忽略
+        }
+    }
+
+    // 写回 GM 存储：合并短时间内的多次写入，避免频繁落盘
+    function persistCacheSoon() {
+        if (cachePersistTimer) return;
+        cachePersistTimer = setTimeout(() => {
+            cachePersistTimer = null;
+            try {
+                if (typeof GM_setValue !== 'function') return;
+                const obj = {};
+                for (const [k, v] of queryCache) obj[k] = v;
+                GM_setValue(STORAGE_KEY_CACHE, JSON.stringify(obj));
+            } catch (e) {
+                // 存储失败不影响功能
+            }
+        }, 500);
+    }
+
     function cacheGet(key) {
         const hit = queryCache.get(key);
         if (!hit) return null;
@@ -186,6 +267,7 @@
             // 简单淘汰最旧的一条
             queryCache.delete(queryCache.keys().next().value);
         }
+        persistCacheSoon();
     }
     // 删除成功后让缓存失效，避免刷新后仍显示"已存在"
     function cacheInvalidate(galleryUrl) {
@@ -193,6 +275,7 @@
         for (const baseUrl of lanraragiInstances) {
             queryCache.delete(`${baseUrl}|${arg}`);
         }
+        persistCacheSoon();
     }
 
     // ==============================================
@@ -331,6 +414,23 @@
         return res.text;
     }
 
+    // 带重试的 HTML 抓取：追溯链上一旦某次网络抖动就整条中断，代价偏高，
+    // 因此对瞬时失败做一次退避重试。
+    async function fetchHtmlWithRetry(url, attempts = 2, backoffMs = 400) {
+        let lastErr;
+        for (let i = 0; i < attempts; i++) {
+            try {
+                return await fetchHtmlAsync(url);
+            } catch (e) {
+                lastErr = e;
+                if (i < attempts - 1) {
+                    await new Promise(r => setTimeout(r, backoffMs));
+                }
+            }
+        }
+        throw lastErr;
+    }
+
     // 判断抓回的是否真的是画廊页（防止登录墙 / sadpanda / CF 校验页）
     function isGalleryPage(doc) {
         return !!(doc.querySelector('.gdt1') || doc.querySelector('#gdd') || doc.querySelector('#gd2'));
@@ -341,6 +441,126 @@
         if (!key) return '(空)';
         if (key.length <= 3) return '***';
         return key.slice(0, 2) + '***' + key.slice(-1);
+    }
+
+    // ==============================================
+    // 设置面板（API Key 配置）
+    // ==============================================
+
+    const SETTINGS_PANEL_ID = 'lrr-settings-panel';
+
+    // 打开设置面板。opts.onSaved 在保存成功后回调；opts.firstRun 用于
+    // 首次运行时的文案。
+    function openSettingsPanel(opts = {}) {
+        const existing = document.getElementById(SETTINGS_PANEL_ID);
+        if (existing) existing.remove();
+
+        const panel = document.createElement('div');
+        panel.id = SETTINGS_PANEL_ID;
+        Object.assign(panel.style, {
+            position: 'fixed', top: '10px', left: '10px', zIndex: 20001,
+            backgroundColor: 'rgba(0,0,0,0.9)', color: 'white',
+            padding: '14px', borderRadius: '8px', width: '320px',
+            fontFamily: 'sans-serif', fontSize: '13px',
+            boxShadow: '0 0 12px rgba(0,0,0,0.6)'
+        });
+
+        const title = document.createElement('div');
+        title.style.cssText = 'font-weight:bold; margin-bottom:8px; border-bottom:1px solid #555; padding-bottom:4px;';
+        title.textContent = '⚙ LANraragi 查询器设置';
+        panel.appendChild(title);
+
+        if (opts.firstRun) {
+            const hint = document.createElement('div');
+            hint.style.cssText = 'font-size:12px; color:#f1c40f; margin-bottom:8px;';
+            hint.textContent = '首次使用：请填写 LANraragi 的 API Key。';
+            panel.appendChild(hint);
+        }
+
+        const label = document.createElement('div');
+        label.style.cssText = 'font-size:12px; color:#bbb; margin-bottom:4px;';
+        label.textContent = 'API Key（保存于 Tampermonkey 存储，不写入源码）';
+        panel.appendChild(label);
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = apiKey || '';
+        input.placeholder = '例如 0123456789abcdef';
+        Object.assign(input.style, {
+            width: '100%', boxSizing: 'border-box', padding: '6px 8px',
+            borderRadius: '4px', border: '1px solid #555',
+            backgroundColor: '#1a1a1a', color: 'white', fontSize: '13px'
+        });
+        panel.appendChild(input);
+
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex; gap:8px; margin-top:10px;';
+
+        const saveBtn = document.createElement('button');
+        saveBtn.textContent = '保存';
+        Object.assign(saveBtn.style, {
+            flex: '1', padding: '7px', border: 'none', borderRadius: '4px',
+            backgroundColor: '#2ecc71', color: 'white', cursor: 'pointer', fontWeight: 'bold'
+        });
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.textContent = '取消';
+        Object.assign(cancelBtn.style, {
+            flex: '1', padding: '7px', border: 'none', borderRadius: '4px',
+            backgroundColor: '#555', color: 'white', cursor: 'pointer'
+        });
+
+        row.appendChild(saveBtn);
+        row.appendChild(cancelBtn);
+        panel.appendChild(row);
+
+        const status = document.createElement('div');
+        status.style.cssText = 'font-size:12px; margin-top:8px; min-height:14px;';
+        panel.appendChild(status);
+
+        function close() { panel.remove(); }
+
+        cancelBtn.onclick = close;
+        saveBtn.onclick = () => {
+            const value = input.value.trim();
+            if (!value) {
+                status.style.color = '#e67e22';
+                status.textContent = 'Key 不能为空。';
+                return;
+            }
+            try {
+                if (typeof GM_setValue === 'function') GM_setValue(STORAGE_KEY_APIKEY, value);
+            } catch (e) {
+                status.style.color = '#e74c3c';
+                status.textContent = '保存失败：' + e.message;
+                return;
+            }
+            apiKey = value;
+            status.style.color = '#2ecc71';
+            status.textContent = '已保存。';
+            setTimeout(close, 600);
+            if (typeof opts.onSaved === 'function') opts.onSaved(value);
+        };
+
+        document.body.appendChild(panel);
+        input.focus();
+        input.select();
+    }
+
+    // 左下角常驻的齿轮按钮，随时可改 Key
+    function createSettingsButton() {
+        const btn = document.createElement('button');
+        btn.textContent = '⚙';
+        btn.title = 'LANraragi 查询器设置';
+        Object.assign(btn.style, {
+            position: 'fixed', bottom: '10px', left: '10px', zIndex: 20000,
+            width: '34px', height: '34px', borderRadius: '50%', border: 'none',
+            cursor: 'pointer', fontSize: '18px', lineHeight: '1',
+            backgroundColor: 'rgba(0,0,0,0.6)', color: 'white',
+            boxShadow: '0 0 6px rgba(0,0,0,0.4)'
+        });
+        btn.onclick = () => openSettingsPanel({});
+        document.body.appendChild(btn);
     }
 
     // ==============================================
@@ -365,8 +585,9 @@
     // 创建侧边栏 UI
     function createOldVersionPanel() {
         const panel = document.createElement('div');
+        // 靠右放置：详情页左上角已被状态面板占用，同侧会重叠。
         Object.assign(panel.style, {
-            position: 'fixed', top: '100px', left: '10px',
+            position: 'fixed', top: '10px', right: '10px',
             backgroundColor: 'rgba(0,0,0,0.85)', color: 'white',
             padding: '12px', zIndex: 10000, borderRadius: '8px',
             boxShadow: '0 0 10px rgba(0,0,0,0.5)', width: '320px',
@@ -488,7 +709,7 @@
 
             // 获取旧版本的 HTML 以继续追溯
             try {
-                const html = await fetchHtmlAsync(urlToCheck);
+                const html = await fetchHtmlWithRetry(urlToCheck);
                 const nextDoc = new DOMParser().parseFromString(html, 'text/html');
 
                 if (!isGalleryPage(nextDoc)) {
@@ -767,7 +988,7 @@
     // 主入口
     // ==============================================
 
-    onReady(async () => {
+    async function runMain() {
         const currentUrl = window.location.href;
 
         // 场景 1：在画廊详情页
@@ -790,6 +1011,25 @@
         if (!gl1tDivs) return; // 非列表页 / 无结果页，静默退出
 
         startGalleryCheck(gl1tDivs);
+    }
+
+    let mainStarted = false;
+    function startMain() {
+        if (mainStarted) return;
+        mainStarted = true;
+        runMain();
+    }
+
+    onReady(() => {
+        loadPersistedCache();
+        createSettingsButton();
+
+        // 没有配置 Key：先弹配置面板，保存后再启动查询
+        if (!apiKey) {
+            openSettingsPanel({ firstRun: true, onSaved: startMain });
+            return;
+        }
+        startMain();
     });
 
 })();
