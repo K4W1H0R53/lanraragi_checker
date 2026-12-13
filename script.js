@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.11
+// @version      2.12
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -596,10 +596,10 @@
     // ==============================================
     // 旧版本追溯与清理（内联）
     //
-    // 不再浮一个黑框，而是往 EH 信息表里加一行 "Old versions:"，排在
-    // "Local:" 下面。每追溯出一层旧版本就追加一条：
+    // 往 EH 信息表里加一行 "Old versions:"，排在 "Local:" 下面。
+    // 默认只显示一个可点击的折叠符号（▸ N），点击才在浮层里展开逐层结果：
     //     ID: 12345 — lrr-cn ×  lrr-jp ×
-    // 删除按钮复用 buildLibraryHits，与 "Local:" 行保持一致的降噪样式。
+    // 浮层固定宽度 + 滚动，不撑破信息表；删除按钮复用 buildLibraryHits。
     // ==============================================
 
     const OLD_VERSION_ROW_ID = 'lrr-old-row';
@@ -719,23 +719,73 @@
         return row;
     }
 
-    // 核心追溯逻辑（内联到信息表）
+    // 核心追溯逻辑：结果默认折叠成一个符号，点击才展开。
+    // 展开内容放在浮层里，固定宽度 + 滚动，绝不撑破信息表 / 越界。
     async function traceAndCheckOldVersions(currentDocument, currentUrl) {
         let parentUrl = getParentUrlFromDoc(currentDocument);
         if (!parentUrl) return; // 如果当前画廊没有旧版本，直接不打扰用户
 
         // 避免重复注入（例如前进后退恢复页面时脚本再次运行）
-        document.querySelectorAll('#lrr-old-row, #lrr-old-badge, #lrr-old-box').forEach(el => el.remove());
+        document.querySelectorAll('#lrr-old-row, #lrr-old-badge, #lrr-old-box, #lrr-old-pop')
+            .forEach(el => el.remove());
 
-        const container = ensureOldVersionContainer();
+        const cell = ensureOldVersionContainer();
 
-        const statusEl = document.createElement('div');
-        statusEl.style.cssText = 'font-size:12px; color:#999; margin-bottom:2px;';
-        statusEl.textContent = '🔍 正在追溯旧版本...';
-        container.appendChild(statusEl);
+        // 常驻元素只有这个折叠符号
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.title = '展开旧版本追溯结果';
+        toggle.style.cssText =
+            'border:1px solid #d5d5d5; background:#f7f7f7; border-radius:3px; cursor:pointer;' +
+            'font-size:12px; line-height:1; padding:2px 6px; color:#3b6ea5; vertical-align:middle;';
+        toggle.textContent = '▸';
+        cell.appendChild(toggle);
 
+        // 追溯进度（临时行，正常结束后移除）
+        const statusEl = document.createElement('span');
+        statusEl.style.cssText = 'font-size:12px; color:#999; margin-left:6px;';
+        statusEl.textContent = '正在追溯旧版本...';
+        cell.appendChild(statusEl);
+
+        // 展开浮层：默认隐藏，点符号才出现
+        const pop = document.createElement('div');
+        pop.id = 'lrr-old-pop';
+        pop.style.cssText =
+            'position:absolute; display:none; z-index:10000; background:#fff; color:#333;' +
+            'border:1px solid #d5d5d5; border-radius:4px; box-shadow:0 2px 8px rgba(0,0,0,0.2);' +
+            'padding:8px 10px; font-size:12px; width:280px; max-height:260px; overflow-y:auto;';
         const listEl = document.createElement('div');
-        container.appendChild(listEl);
+        pop.appendChild(listEl);
+        document.body.appendChild(pop);
+
+        let open = false;
+        let count = 0;
+
+        function label() {
+            return `${open ? '▾' : '▸'}${count ? ' ' + count : ''}`;
+        }
+        function positionPop() {
+            const r = toggle.getBoundingClientRect();
+            const pw = pop.offsetWidth || 280;
+            let left = r.left + window.scrollX;
+            if (r.left + pw > window.innerWidth - 8) {
+                left = Math.max(8, window.scrollX + window.innerWidth - 8 - pw);
+            }
+            pop.style.left = left + 'px';
+            pop.style.top = (r.bottom + window.scrollY + 4) + 'px';
+        }
+        function setOpen(v) {
+            open = v;
+            pop.style.display = v ? 'block' : 'none';
+            toggle.textContent = label();
+            toggle.title = v ? '收起旧版本追溯结果' : '展开旧版本追溯结果';
+            if (v) positionPop();
+        }
+        toggle.onclick = (e) => { e.stopPropagation(); setOpen(!open); };
+        // 点浮层以外的地方自动收起
+        document.addEventListener('click', (e) => {
+            if (open && !pop.contains(e.target) && e.target !== toggle) setOpen(false);
+        });
 
         let urlToCheck = parentUrl;
         let depth = 1;
@@ -743,10 +793,12 @@
 
         // 限制最大追溯深度，防止死循环
         while (urlToCheck && depth <= MAX_TRACE_DEPTH) {
-            statusEl.textContent = `🔍 正在追溯旧版本... (深度 ${depth})`;
+            statusEl.textContent = `正在追溯旧版本... (深度 ${depth})`;
 
             const result = await checkUrlInLanraragiAsync(urlToCheck);
             listEl.appendChild(buildOldVersionEntry(urlToCheck, result));
+            count++;
+            toggle.textContent = label();
 
             // 获取旧版本的 HTML 以继续追溯
             try {
@@ -767,10 +819,10 @@
         }
 
         if (stoppedByError) {
-            statusEl.textContent = `⚠️ 追溯中断：${stoppedByError}`;
+            statusEl.textContent = `⚠️ ${stoppedByError}`;
             statusEl.style.color = '#e67e22';
         } else {
-            // 追溯正常结束：移除临时状态行，只留追溯结果，减少信息表噪音
+            // 追溯正常结束：移除进度提示，只留折叠符号
             statusEl.remove();
         }
     }
