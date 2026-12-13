@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.9
+// @version      2.10
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -629,8 +629,11 @@
             const label = document.createElement('td');
             label.className = 'gdt1';
             label.textContent = 'Old versions:';
+            // 值单元格可能很高（多层旧版本），强制顶对齐，否则标签会被垂直居中
+            label.style.verticalAlign = 'top';
             const cell = document.createElement('td');
             cell.className = 'gdt2';
+            cell.style.verticalAlign = 'top';
             row.appendChild(label);
             row.appendChild(cell);
 
@@ -884,8 +887,10 @@
             const label = document.createElement('td');
             label.className = 'gdt1';
             label.textContent = 'Local:';
+            label.style.verticalAlign = 'top';
             const cell = document.createElement('td');
             cell.className = 'gdt2';
+            cell.style.verticalAlign = 'top';
             cell.appendChild(value);
             row.appendChild(label);
             row.appendChild(cell);
