@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.6
+// @version      2.7
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -145,7 +145,7 @@
     //   1) 日常不设并发限制，全部请求同时发出（实测限流反而慢 34 倍）；
     //      仅保留 MAX_CONCURRENCY 作为极端大页的兜底闸门
     //   2) 同一画廊的多个 source 候选并行发出，而非串行
-    //   3) 结果缓存持久化到 GM 存储，翻页/重复浏览零请求
+    //   3) 结果缓存持久化到 GM 存储，翻页/回退零请求；刷新则强制重查
     // ---------------------------------------------------------------
 
     // 全局并发闸门：在途请求超过 MAX_CONCURRENCY 时排队。
@@ -209,14 +209,44 @@
         return String(galleryUrl).replace('e-hentai.org', 'exhentai.org');
     }
 
-    // 查询结果缓存：持久化到 GM 存储，翻页/重复浏览零请求。
+    // 查询结果缓存：持久化到 GM 存储，翻页/前进后退零请求。
     //
     // 之前的实现是纯内存 Map，但 EH 翻页是整页刷新，脚本重载后缓存
     // 即清空，注释里承诺的「翻页零请求」从未兑现。这里改为读写
     // GM_setValue/GM_getValue，并对旧条目做 TTL 淘汰。
+    //
+    // 重要：缓存只在「站内导航」时复用。用户主动刷新页面时必须重新
+    // 查询，否则刷新后仍显示旧结果（新增了档案也看不到），这就是
+    // 之前「刷新不重新触发检查」的原因。靠 isHardReload() 区分。
     const STORAGE_KEY_CACHE = 'lrrQueryCache';
     const queryCache = new Map();
     let cachePersistTimer = null;
+
+    // 判断本次加载是否为「用户主动刷新」。刷新应当强制重查；站内翻页、
+    // 前进后退属于正常导航，可以走缓存。
+    function isHardReload() {
+        try {
+            const entries = performance.getEntriesByType && performance.getEntriesByType('navigation');
+            if (entries && entries.length && entries[0].type) {
+                return entries[0].type === 'reload';
+            }
+            if (performance.navigation) {
+                return performance.navigation.type === 1; // 1 = TYPE_RELOAD
+            }
+        } catch (e) {
+            // 环境不支持时按「非刷新」处理，行为与旧版一致
+        }
+        return false;
+    }
+
+    function clearPersistedCache() {
+        queryCache.clear();
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(STORAGE_KEY_CACHE, '');
+        } catch (e) {
+            // 忽略
+        }
+    }
 
     function loadPersistedCache() {
         try {
@@ -1021,7 +1051,12 @@
     }
 
     onReady(() => {
-        loadPersistedCache();
+        // 刷新时清空缓存，强制重新查询；站内导航则复用缓存。
+        if (isHardReload()) {
+            clearPersistedCache();
+        } else {
+            loadPersistedCache();
+        }
         createSettingsButton();
 
         // 没有配置 Key：先弹配置面板，保存后再启动查询
