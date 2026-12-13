@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.12
+// @version      2.13
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -767,12 +767,31 @@
         function positionPop() {
             const r = toggle.getBoundingClientRect();
             const pw = pop.offsetWidth || 280;
-            let left = r.left + window.scrollX;
-            if (r.left + pw > window.innerWidth - 8) {
-                left = Math.max(8, window.scrollX + window.innerWidth - 8 - pw);
+            const margin = 8;
+
+            // 水平：贴左，超出视口则钳制到视口内
+            let left = r.left;
+            if (r.left + pw > window.innerWidth - margin) left = window.innerWidth - margin - pw;
+            if (left < margin) left = margin;
+            pop.style.left = (left + window.scrollX) + 'px';
+
+            // 垂直：EH 的信息框高度固定，浮层超出框底会盖住下方内容。
+            // 以信息表的上下边作为"范围"，优先向下，放不下就向上，并限高滚动。
+            const table = toggle.closest('table');
+            const tr = table ? table.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+            const spaceBelow = Math.min(tr.bottom, window.innerHeight) - r.bottom - margin;
+            const spaceAbove = r.top - Math.max(tr.top, 0) - margin;
+
+            pop.style.maxHeight = 'none';
+            const naturalH = pop.offsetHeight;
+
+            if (naturalH <= spaceBelow || spaceBelow >= spaceAbove) {
+                pop.style.maxHeight = Math.max(100, spaceBelow) + 'px';
+                pop.style.top = (r.bottom + window.scrollY + 4) + 'px';
+            } else {
+                pop.style.maxHeight = Math.max(100, spaceAbove) + 'px';
+                pop.style.top = (r.top + window.scrollY - pop.offsetHeight - 4) + 'px';
             }
-            pop.style.left = left + 'px';
-            pop.style.top = (r.bottom + window.scrollY + 4) + 'px';
         }
         function setOpen(v) {
             open = v;
@@ -786,6 +805,7 @@
         document.addEventListener('click', (e) => {
             if (open && !pop.contains(e.target) && e.target !== toggle) setOpen(false);
         });
+        window.addEventListener('resize', () => { if (open) positionPop(); });
 
         let urlToCheck = parentUrl;
         let depth = 1;
