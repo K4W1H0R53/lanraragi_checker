@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.13
+// @version      2.14
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -624,6 +624,7 @@
     function ensureOldVersionContainer() {
         const table = findInfoTable();
         if (table) {
+            ensureGalleryBoxGrows();
             const row = document.createElement('tr');
             row.id = OLD_VERSION_ROW_ID;
             const label = document.createElement('td');
@@ -776,11 +777,12 @@
             pop.style.left = (left + window.scrollX) + 'px';
 
             // 垂直：EH 的信息框高度固定，浮层超出框底会盖住下方内容。
-            // 以信息表的上下边作为"范围"，优先向下，放不下就向上，并限高滚动。
-            const table = toggle.closest('table');
-            const tr = table ? table.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
-            const spaceBelow = Math.min(tr.bottom, window.innerHeight) - r.bottom - margin;
-            const spaceAbove = r.top - Math.max(tr.top, 0) - margin;
+            // 以整个 #gmid 信息框的上下边作为"范围"（该框已放开高度、会随内容增高），
+            // 优先向下，放不下就向上，并限高滚动，始终留在框内、不盖住下方工具栏。
+            const box = document.getElementById('gmid');
+            const br = box ? box.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+            const spaceBelow = Math.min(br.bottom, window.innerHeight) - r.bottom - margin;
+            const spaceAbove = r.top - Math.max(br.top, 0) - margin;
 
             pop.style.maxHeight = 'none';
             const naturalH = pop.offsetHeight;
@@ -872,6 +874,20 @@
         return cells.length ? cells[0].closest('table') : null;
     }
 
+    // EH 的 #gmid 是写死的固定高度（height:330px），而左列 #gd3 是浮动的。
+    // 我们往信息表里注入的 "Local:" / "Old versions:" 行会把左列撑高，
+    // 超出的部分会顶破 #gmid 的固定边界，盖住下方 E-Hentai Downloader 工具栏
+    // （实测 1280px 宽度下会溢出约 23px）。
+    // #gmid 本身是浮动元素（会建立 BFC），只要放开高度就能自动包住浮动子列：
+    // min-height 保留原始 330px 外观，内容更多时自然增高，绝不溢出。
+    function ensureGalleryBoxGrows() {
+        if (document.getElementById('lrr-layout-fix')) return;
+        const style = document.createElement('style');
+        style.id = 'lrr-layout-fix';
+        style.textContent = '#gmid{height:auto !important; min-height:330px;}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+
     // 构建实例列表内容：链接 + 低调删除按钮
     // invalidateUrl 用于删除成功后失效对应 URL 的缓存，默认是当前页面。
     function buildLibraryHits(hits, onAllDeleted, invalidateUrl) {
@@ -958,6 +974,7 @@
         // 1) 插进 EH 信息表
         const table = findInfoTable();
         if (table) {
+            ensureGalleryBoxGrows();
             const row = document.createElement('tr');
             row.id = 'lrr-local-row';
             const label = document.createElement('td');
