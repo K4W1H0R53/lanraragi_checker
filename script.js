@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.7
+// @version      2.9
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -594,8 +594,15 @@
     }
 
     // ==============================================
-    // 旧版本追溯与清理
+    // 旧版本追溯与清理（内联）
+    //
+    // 不再浮一个黑框，而是往 EH 信息表里加一行 "Old versions:"，排在
+    // "Local:" 下面。每追溯出一层旧版本就追加一条：
+    //     ID: 12345 — lrr-cn ×  lrr-jp ×
+    // 删除按钮复用 buildLibraryHits，与 "Local:" 行保持一致的降噪样式。
     // ==============================================
+
+    const OLD_VERSION_ROW_ID = 'lrr-old-row';
 
     // 从 DOM 中提取 Parent URL
     function getParentUrlFromDoc(doc) {
@@ -612,119 +619,116 @@
         return null; // 没有找到或者是 None
     }
 
-    // 创建侧边栏 UI
-    function createOldVersionPanel() {
-        const panel = document.createElement('div');
-        // 靠右放置：详情页左上角已被状态面板占用，同侧会重叠。
-        Object.assign(panel.style, {
-            position: 'fixed', top: '10px', right: '10px',
-            backgroundColor: 'rgba(0,0,0,0.85)', color: 'white',
-            padding: '12px', zIndex: 10000, borderRadius: '8px',
-            boxShadow: '0 0 10px rgba(0,0,0,0.5)', width: '320px',
-            fontFamily: 'sans-serif', fontSize: '13px'
+    // 找到（或创建）承载旧版本追溯结果的内联容器。
+    // 优先放进 EH 信息表里 "Local:" 行的正下方；找不到表则退到标题徽章 / 轻量盒子。
+    function ensureOldVersionContainer() {
+        const table = findInfoTable();
+        if (table) {
+            const row = document.createElement('tr');
+            row.id = OLD_VERSION_ROW_ID;
+            const label = document.createElement('td');
+            label.className = 'gdt1';
+            label.textContent = 'Old versions:';
+            const cell = document.createElement('td');
+            cell.className = 'gdt2';
+            row.appendChild(label);
+            row.appendChild(cell);
+
+            const body = table.tBodies && table.tBodies[0];
+            const localRow = document.getElementById('lrr-local-row');
+            if (body && localRow && localRow.parentNode === body) {
+                body.insertBefore(row, localRow.nextSibling);
+            } else {
+                (body || table).appendChild(row);
+            }
+            return cell;
+        }
+
+        // 退一步：贴在画廊标题后面
+        const gn = document.querySelector('#gn');
+        if (gn) {
+            const badge = document.createElement('span');
+            badge.id = 'lrr-old-badge';
+            badge.style.cssText = 'margin-left:10px; font-size:13px; font-weight:normal; display:inline-block;';
+            gn.appendChild(badge);
+            return badge;
+        }
+
+        // 兜底：右上角轻量面板
+        const box = document.createElement('div');
+        box.id = 'lrr-old-box';
+        Object.assign(box.style, {
+            position: 'fixed', top: '10px', right: '10px', zIndex: 10000,
+            backgroundColor: '#fff', color: '#333', border: '1px solid #d5d5d5',
+            borderRadius: '4px', padding: '6px 10px', fontSize: '12px',
+            boxShadow: '0 1px 4px rgba(0,0,0,0.15)'
         });
-        panel.innerHTML = `
-            <div style="font-weight:bold; margin-bottom:8px; border-bottom:1px solid #555; padding-bottom:4px; display:flex; justify-content:space-between;">
-                <span>🔄 旧版本清理助手</span>
-                <span id="ov-close" style="cursor:pointer; color:#ccc;">×</span>
-            </div>
-            <div id="ov-status" style="color:#00bfff; margin-bottom:8px;">正在提取关系树...</div>
-            <ul id="ov-list" style="list-style:none; padding:0; margin:0; max-height: 300px; overflow-y: auto;"></ul>
-        `;
-        document.body.appendChild(panel);
-        panel.querySelector('#ov-close').onclick = () => panel.style.display = 'none';
-        return panel;
+        document.body.appendChild(box);
+        return box;
     }
 
-    // 在追溯列表中渲染一条记录
-    function renderTraceItem(listEl, urlToCheck, result) {
+    // 追溯列表里的一条记录（内联行）：ID 链接 + 命中实例 / 状态
+    function buildOldVersionEntry(urlToCheck, result) {
         const parsed = parseGalleryUrl(urlToCheck);
         const gid = parsed ? parsed.gid : '未知';
 
-        const li = document.createElement('li');
-        li.style.cssText = 'margin-bottom:6px; padding:8px; background:rgba(255,255,255,0.1); border-radius:4px;';
+        const row = document.createElement('div');
+        row.style.cssText = 'margin:2px 0;';
 
-        const titleEl = document.createElement('div');
-        titleEl.style.marginBottom = '6px';
         const link = document.createElement('a');
         link.href = urlToCheck;
         link.target = '_blank';
-        link.textContent = `📄 ID: ${gid}`;
-        link.style.cssText = 'color:#bdc3c7; text-decoration:none; font-weight:bold;';
-        titleEl.appendChild(link);
-        li.appendChild(titleEl);
+        link.textContent = `ID: ${gid}`;
+        link.title = urlToCheck;
+        link.style.cssText = 'color:#3b6ea5; text-decoration:none;';
+        row.appendChild(link);
 
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex; justify-content:space-between; align-items:center;';
+        const gap = document.createElement('span');
+        gap.textContent = '  ';
+        row.appendChild(gap);
 
         if (result.state === STATE.FOUND) {
-            link.style.color = '#f1c40f';
-
-            const labels = document.createElement('span');
-            labels.style.cssText = 'color:#2ecc71; font-size:12px;';
-            labels.textContent = `✅ 发现于 ${result.hits.map(h => new URL(h.baseUrl).hostname).join(', ')}`;
-            row.appendChild(labels);
-
-            // 每个命中实例都给出一个删除按钮，避免只清理了一个库
-            result.hits.forEach(hit => {
-                const delBtn = document.createElement('button');
-                delBtn.textContent = '🗑️ 删除残留';
-                Object.assign(delBtn.style, {
-                    backgroundColor: '#e74c3c', color: 'white', border: 'none',
-                    padding: '4px 8px', borderRadius: '4px', cursor: 'pointer',
-                    fontSize: '12px', marginLeft: '4px'
-                });
-
-                delBtn.onclick = async () => {
-                    const host = new URL(hit.baseUrl).hostname;
-                    const detail = hit.title ? `\n${hit.title}` : '';
-                    if (!confirm(`确定要从 ${host} 彻底删除该旧版本吗？\nID: ${hit.id}${detail}`)) return;
-
-                    delBtn.disabled = true;
-                    delBtn.textContent = '⏳ 删除中...';
-                    delBtn.style.backgroundColor = '#95a5a6';
-
-                    const success = await deleteGalleryAsync(hit.id, hit.baseUrl);
-                    if (success) {
-                        cacheInvalidate(urlToCheck);
-                        delBtn.textContent = '已清理';
-                        li.style.opacity = '0.5';
-                        li.style.textDecoration = 'line-through';
-                    } else {
-                        delBtn.textContent = '❌ 失败';
-                        delBtn.style.backgroundColor = '#e74c3c';
-                        delBtn.disabled = false;
-                    }
-                };
-
-                row.appendChild(delBtn);
-            });
+            const dot = document.createElement('span');
+            dot.textContent = '●';
+            dot.style.cssText = 'color:#2ecc71; margin-right:6px;';
+            row.appendChild(dot);
+            // 删除按钮复用 buildLibraryHits，与 "Local:" 行保持一致的降噪样式；
+            // 删除后失效的是该旧版本 URL 的缓存，而非当前页面。
+            row.appendChild(buildLibraryHits(result.hits, () => { row.style.opacity = '0.5'; }, urlToCheck));
         } else if (result.state === STATE.ERROR) {
+            const label = document.createElement('span');
             const detail = result.errors.map(e => `${new URL(e.baseUrl).hostname}: ${e.reason}`).join('; ');
-            const labels = document.createElement('span');
-            labels.style.cssText = 'color:#e67e22; font-size:12px;';
-            labels.textContent = `⚠️ 查询失败`;
-            labels.title = detail;
-            row.appendChild(labels);
+            label.textContent = '⚠️ 查询失败';
+            label.title = detail;
+            label.style.cssText = 'color:#e67e22; font-size:12px;';
+            row.appendChild(label);
         } else {
-            const labels = document.createElement('span');
-            labels.style.cssText = 'color:#95a5a6; font-size:12px;';
-            labels.textContent = '❌ 未在本地';
-            row.appendChild(labels);
+            const label = document.createElement('span');
+            label.textContent = '❌ 未在本地';
+            label.style.cssText = 'color:#999; font-size:12px;';
+            row.appendChild(label);
         }
 
-        li.appendChild(row);
-        listEl.appendChild(li);
+        return row;
     }
 
-    // 核心追溯逻辑
+    // 核心追溯逻辑（内联到信息表）
     async function traceAndCheckOldVersions(currentDocument, currentUrl) {
         let parentUrl = getParentUrlFromDoc(currentDocument);
         if (!parentUrl) return; // 如果当前画廊没有旧版本，直接不打扰用户
 
-        const panel = createOldVersionPanel();
-        const statusEl = panel.querySelector('#ov-status');
-        const listEl = panel.querySelector('#ov-list');
+        // 避免重复注入（例如前进后退恢复页面时脚本再次运行）
+        document.querySelectorAll('#lrr-old-row, #lrr-old-badge, #lrr-old-box').forEach(el => el.remove());
+
+        const container = ensureOldVersionContainer();
+
+        const statusEl = document.createElement('div');
+        statusEl.style.cssText = 'font-size:12px; color:#999; margin-bottom:2px;';
+        statusEl.textContent = '🔍 正在追溯旧版本...';
+        container.appendChild(statusEl);
+
+        const listEl = document.createElement('div');
+        container.appendChild(listEl);
 
         let urlToCheck = parentUrl;
         let depth = 1;
@@ -735,7 +739,7 @@
             statusEl.textContent = `🔍 正在追溯旧版本... (深度 ${depth})`;
 
             const result = await checkUrlInLanraragiAsync(urlToCheck);
-            renderTraceItem(listEl, urlToCheck, result);
+            listEl.appendChild(buildOldVersionEntry(urlToCheck, result));
 
             // 获取旧版本的 HTML 以继续追溯
             try {
@@ -759,88 +763,172 @@
             statusEl.textContent = `⚠️ 追溯中断：${stoppedByError}`;
             statusEl.style.color = '#e67e22';
         } else {
-            statusEl.textContent = '✅ 追溯完成。';
-            statusEl.style.color = '#2ecc71';
+            // 追溯正常结束：移除临时状态行，只留追溯结果，减少信息表噪音
+            statusEl.remove();
         }
     }
 
     // ==============================================
-    // 详情页状态面板
+    // 详情页状态提示
+    //
+    // 不再浮一个黑色弹窗在页面上，改用内联方式呈现"已在库"：
+    //   1) 首选：往 EH 自己的信息表里加一行 "Local:"，与 Category /
+    //      Uploader 等字段并列，视觉上就像站点自带的内容；
+    //   2) 退一步：贴在画廊标题 #gn 后面；
+    //   3) 兜底：右上角一个轻量浅色小面板。
+    // 每个命中实例是一个可点开的链接，后面跟一个低调的 × 删除按钮
+    // （悬停才变红），避免原来那种满屏红色按钮的拥挤感。
     // ==============================================
 
-    function createStatusPanel() {
-        const panel = document.createElement('div');
-        Object.assign(panel.style, {
-            position: 'fixed', top: '10px', left: '10px',
-            backgroundColor: 'rgba(0,0,0,0.85)', color: 'white',
-            padding: '12px', zIndex: 10000, borderRadius: '8px',
-            boxShadow: '0 0 10px rgba(0,0,0,0.4)', width: '220px',
-            fontFamily: 'sans-serif', fontSize: '13px'
-        });
-        document.body.appendChild(panel);
-        return panel;
+    const LOCAL_STATUS_IDS = '#lrr-local-row, #lrr-local-badge, #lrr-local-box';
+
+    // 找到 EH 的画廊信息表（含 Category/Uploader 等字段的那张）
+    function findInfoTable() {
+        const cells = document.querySelectorAll('.gdt1');
+        for (const cell of cells) {
+            if (/^(category|uploader|posted|language|file size|length|favorites|parent)/i.test(cell.textContent.trim())) {
+                return cell.closest('table');
+            }
+        }
+        return cells.length ? cells[0].closest('table') : null;
     }
 
-    function showGalleryStatus(result) {
-        const panel = createStatusPanel();
+    // 构建实例列表内容：链接 + 低调删除按钮
+    // invalidateUrl 用于删除成功后失效对应 URL 的缓存，默认是当前页面。
+    function buildLibraryHits(hits, onAllDeleted, invalidateUrl) {
+        const frag = document.createDocumentFragment();
+        let alive = hits.length;
 
-        const header = document.createElement('div');
-        header.style.marginBottom = '8px';
-        header.style.fontWeight = 'bold';
-        header.textContent = '🟢 已在数据库中';
-        panel.appendChild(header);
-
-        result.hits.forEach(hit => {
+        hits.forEach(hit => {
             const host = new URL(hit.baseUrl).hostname;
-            const row = document.createElement('div');
-            row.style.cssText = 'display:flex; align-items:center; gap:6px; margin-bottom:8px;';
+
+            const wrap = document.createElement('span');
+            wrap.style.cssText = 'white-space:nowrap; margin-right:8px;';
 
             const link = document.createElement('a');
             link.href = `${hit.baseUrl}/reader?id=${encodeURIComponent(hit.id)}`;
             link.target = '_blank';
             link.textContent = host;
-            link.style.cssText = 'color:#7fd4ff; text-decoration:none; flex:1;';
-            row.appendChild(link);
+            link.title = `在 ${host} 中打开`;
+            link.style.color = '#3b6ea5';
+            wrap.appendChild(link);
 
-            const deleteButton = document.createElement('button');
-            deleteButton.textContent = '🗑️';
-            Object.assign(deleteButton.style, {
-                backgroundColor: '#c0392b', color: 'white', border: 'none',
-                padding: '4px 8px', borderRadius: '4px', cursor: 'pointer'
-            });
-            deleteButton.title = '从该实例删除此画廊';
+            const del = document.createElement('button');
+            del.type = 'button';
+            del.textContent = '×';
+            del.title = `从 ${host} 删除此画廊`;
+            del.style.cssText =
+                'border:none;background:none;cursor:pointer;color:#bbb;' +
+                'font-size:12px;line-height:1;padding:0 2px;vertical-align:1px;';
+            del.onmouseenter = () => { if (!del.disabled) del.style.color = '#c0392b'; };
+            del.onmouseleave = () => { del.style.color = '#bbb'; };
 
-            deleteButton.onclick = async () => {
+            del.onclick = async () => {
                 const detail = hit.title ? `\n${hit.title}` : '';
                 if (!confirm(`确定要从 ${host} 删除该画廊吗？\nID: ${hit.id}${detail}`)) return;
 
-                deleteButton.disabled = true;
-                deleteButton.textContent = '…';
-
+                del.disabled = true;
+                del.style.cursor = 'default';
                 const success = await deleteGalleryAsync(hit.id, hit.baseUrl);
                 if (success) {
-                    cacheInvalidate(window.location.href);
-                    row.remove();
-                    if (panel.querySelectorAll('a').length === 0) {
-                        header.textContent = '✅ 已删除';
-                        panel.style.opacity = '0.6';
-                    }
+                    cacheInvalidate(invalidateUrl || window.location.href);
+                    wrap.remove();
+                    alive--;
+                    if (alive === 0 && typeof onAllDeleted === 'function') onAllDeleted();
                 } else {
                     alert('删除失败，请检查网络或后端状态');
-                    deleteButton.textContent = '🗑️';
-                    deleteButton.disabled = false;
+                    del.disabled = false;
+                    del.style.cursor = 'pointer';
+                    del.style.color = '#bbb';
                 }
             };
 
-            row.appendChild(deleteButton);
-            panel.appendChild(row);
+            wrap.appendChild(del);
+            frag.appendChild(wrap);
         });
+
+        return frag;
     }
 
-    // 查询失败时明确告知用户，而不是静默当作"未收藏"
+    // 状态值：绿点 + 实例列表
+    function buildLibraryStatusValue(result) {
+        const value = document.createElement('span');
+
+        const dot = document.createElement('span');
+        dot.textContent = '●';
+        dot.style.cssText = 'color:#2ecc71; margin-right:6px;';
+        value.appendChild(dot);
+
+        value.appendChild(buildLibraryHits(result.hits, () => {
+            dot.style.color = '#ccc';
+            const note = document.createElement('span');
+            note.textContent = '已全部清理';
+            note.style.color = '#999';
+            value.appendChild(note);
+        }));
+
+        return value;
+    }
+
+    function showGalleryStatus(result) {
+        // 避免重复注入（例如前进后退恢复页面时脚本再次运行）
+        document.querySelectorAll(LOCAL_STATUS_IDS).forEach(el => el.remove());
+
+        const value = buildLibraryStatusValue(result);
+
+        // 1) 插进 EH 信息表
+        const table = findInfoTable();
+        if (table) {
+            const row = document.createElement('tr');
+            row.id = 'lrr-local-row';
+            const label = document.createElement('td');
+            label.className = 'gdt1';
+            label.textContent = 'Local:';
+            const cell = document.createElement('td');
+            cell.className = 'gdt2';
+            cell.appendChild(value);
+            row.appendChild(label);
+            row.appendChild(cell);
+            const body = table.tBodies && table.tBodies[0];
+            (body || table).appendChild(row);
+            return;
+        }
+
+        // 2) 贴在画廊标题后面
+        const gn = document.querySelector('#gn');
+        if (gn) {
+            const badge = document.createElement('span');
+            badge.id = 'lrr-local-badge';
+            badge.style.cssText = 'margin-left:10px; font-size:13px; font-weight:normal;';
+            badge.appendChild(value);
+            gn.appendChild(badge);
+            return;
+        }
+
+        // 3) 兜底：右上角轻量面板
+        const box = document.createElement('div');
+        box.id = 'lrr-local-box';
+        Object.assign(box.style, {
+            position: 'fixed', top: '10px', right: '10px', zIndex: 10000,
+            backgroundColor: '#fff', color: '#333', border: '1px solid #d5d5d5',
+            borderRadius: '4px', padding: '6px 10px', fontSize: '12px',
+            boxShadow: '0 1px 4px rgba(0,0,0,0.15)'
+        });
+        box.appendChild(value);
+        document.body.appendChild(box);
+    }
+
+    // 查询失败时用轻量浅色面板提示（这类信息需要显眼，保留浮动面板）
     function showQueryError(result) {
-        const panel = createStatusPanel();
-        panel.style.borderLeft = '3px solid #e67e22';
+        const panel = document.createElement('div');
+        Object.assign(panel.style, {
+            position: 'fixed', top: '10px', left: '10px', zIndex: 10000,
+            backgroundColor: '#fff', color: '#333', border: '1px solid #e0e0e0',
+            borderLeft: '3px solid #e67e22',
+            padding: '10px 12px', borderRadius: '4px', maxWidth: '280px',
+            boxShadow: '0 1px 6px rgba(0,0,0,0.15)',
+            fontFamily: 'sans-serif', fontSize: '12px', lineHeight: '1.5'
+        });
 
         const header = document.createElement('div');
         header.style.cssText = 'font-weight:bold; margin-bottom:6px; color:#e67e22;';
@@ -849,15 +937,17 @@
 
         result.errors.forEach(err => {
             const line = document.createElement('div');
-            line.style.cssText = 'font-size:12px; color:#ddd; margin-bottom:2px;';
+            line.style.cssText = 'color:#555; margin-bottom:2px;';
             line.textContent = `${new URL(err.baseUrl).hostname}: ${err.reason}`;
             panel.appendChild(line);
         });
 
         const hint = document.createElement('div');
-        hint.style.cssText = 'font-size:11px; color:#95a5a6; margin-top:8px;';
+        hint.style.cssText = 'font-size:11px; color:#999; margin-top:8px;';
         hint.textContent = `当前 API Key: ${maskKey(apiKey)}`;
         panel.appendChild(hint);
+
+        document.body.appendChild(panel);
     }
 
     // ==============================================
