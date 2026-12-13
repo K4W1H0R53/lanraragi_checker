@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EH本地查询器
 // @namespace    http://tampermonkey.net/
-// @version      2.14
+// @version      2.15
 // @description  高亮显示EH网站的画廊是否在本地Lanraragi数据库内，并支持追溯清理旧版本
 // @author       K4W1H0R53
 // @match        https://exhentai.org/*
@@ -1054,6 +1054,48 @@
     // 列表页批量查询
     // ==============================================
 
+    const LIST_STATUS_ID = 'lrr-list-status';
+
+    // 列表页顶部的状态栏：不再用角落里的深色悬浮框，而是插在结果网格正上方、
+    // 与 EH 自身米色面板（#F2F0E4 / 边框 #D9D7CC / 暗红点缀）融为一体的内联条。
+    // 进度、命中数、失败数、进度条、隐藏开关都收进这一条里；每个实例的明细放进
+    // title 悬浮提示，保持界面干净。
+    function createListStatusBar(total) {
+        const bar = document.createElement('div');
+        bar.id = LIST_STATUS_ID;
+        bar.style.cssText = [
+            'display:flex', 'align-items:center', 'flex-wrap:wrap', 'gap:10px',
+            'width:99%', 'max-width:1180px', 'margin:8px auto', 'padding:6px 10px',
+            'background:#F2F0E4', 'border:1px solid #D9D7CC', 'border-left:3px solid #5C0D12',
+            'border-radius:4px', 'box-sizing:border-box',
+            'font-size:12px', 'color:#333', 'font-family:Verdana,Arial,sans-serif'
+        ].join(';');
+
+        const text = document.createElement('span');
+        text.textContent = `本地库检查中… 0/${total}`;
+
+        const found = document.createElement('span');
+        found.style.cssText = 'color:#8F4701;';
+        found.textContent = '已入库 0';
+
+        const error = document.createElement('span');
+        error.style.cssText = 'color:#b5651d; display:none;';
+
+        const track = document.createElement('span');
+        track.style.cssText = 'flex:0 0 120px; height:6px; background:#D9D7CC; border-radius:3px; overflow:hidden;';
+        const fill = document.createElement('span');
+        fill.style.cssText = 'display:block; height:100%; width:0; background:#8F4701; transition:width .25s;';
+        track.appendChild(fill);
+
+        const toggle = document.createElement('a');
+        toggle.href = '#';
+        toggle.style.cssText = 'margin-left:auto; color:#5C0D12; text-decoration:none; cursor:pointer; display:none;';
+        toggle.textContent = '隐藏已入库';
+
+        bar.append(text, found, error, track, toggle);
+        return { bar, text, found, error, fill, toggle };
+    }
+
     async function startGalleryCheck(gl1tDivs) {
         const hrefs = [];
         const divMap = new Map();
@@ -1068,94 +1110,78 @@
         });
         if (hrefs.length === 0) return;
 
-        // 隐藏按钮
-        const toggleButton = document.createElement('button');
-        toggleButton.textContent = '👁️ 隐藏已存在画廊';
-        Object.assign(toggleButton.style, {
-            position: 'fixed', top: '10px', right: '10px', zIndex: 10001,
-            backgroundColor: 'rgba(0,0,0,0.7)', color: 'white', padding: '10px',
-            border: 'none', borderRadius: '6px', cursor: 'pointer', boxShadow: '0 0 6px rgba(0,0,0,0.3)'
-        });
-        document.body.appendChild(toggleButton);
+        // 避免重复注入（例如站内翻页后脚本再次运行）
+        const stale = document.getElementById(LIST_STATUS_ID);
+        if (stale) stale.remove();
 
-        toggleButton.onclick = function () {
+        const ui = createListStatusBar(hrefs.length);
+
+        // 插到结果网格的正上方，让它成为页面流的一部分。
+        const grid = gl1tDivs[0].parentElement;
+        if (grid && grid.parentNode) {
+            grid.parentNode.insertBefore(ui.bar, grid);
+        } else {
+            const nav = document.querySelector('.searchnav');
+            if (nav && nav.parentNode) nav.parentNode.insertBefore(ui.bar, nav.nextSibling);
+            else document.body.insertBefore(ui.bar, document.body.firstChild);
+        }
+
+        ui.toggle.onclick = (e) => {
+            e.preventDefault();
             hideExistingGalleries = !hideExistingGalleries;
-            toggleButton.textContent = hideExistingGalleries ? '👁️ 显示所有画廊' : '👁️ 隐藏已存在画廊';
+            ui.toggle.textContent = hideExistingGalleries ? '显示全部' : '隐藏已入库';
             hiddenDivs.forEach(div => {
                 div.style.display = hideExistingGalleries ? 'none' : (div.dataset.originalDisplay || '');
             });
         };
-
-        // 进度窗口
-        const progressWindow = document.createElement('div');
-        Object.assign(progressWindow.style, {
-            position: 'fixed', bottom: '10px', right: '10px', width: '280px',
-            backgroundColor: 'rgba(0,0,0,0.85)', color: 'white', padding: '12px',
-            borderRadius: '8px', fontSize: '14px', zIndex: 10002, fontFamily: 'monospace',
-            boxShadow: '0 0 10px rgba(0,0,0,0.4)'
-        });
-        progressWindow.innerHTML = `
-            <div><b>Lanraragi 查询中...</b> <span id="pw-close" style="float:right; cursor:pointer;">×</span></div>
-            <div id="progress-text" style="margin-top:4px;">已检查 0 / ${hrefs.length}</div>
-            <div id="progress-found" style="color:#f1c40f;">已存在：0</div>
-            <div id="progress-error" style="color:#e67e22; display:none;">查询失败：0</div>
-            <div id="instance-table" style="margin-top:8px; border-top:1px solid #444; padding-top:8px;"></div>
-            <div id="progress-bar" style="width:100%;background:#444;height:8px;border-radius:4px;margin-top:10px;">
-                <div id="progress-bar-inner" style="width:0%;height:100%;background:#00bfff;border-radius:4px; transition:width 0.3s;"></div>
-            </div>
-        `;
-        document.body.appendChild(progressWindow);
-        progressWindow.querySelector('#pw-close').onclick = () => progressWindow.style.display = 'none';
-
-        const progressText = progressWindow.querySelector('#progress-text');
-        const progressFound = progressWindow.querySelector('#progress-found');
-        const progressError = progressWindow.querySelector('#progress-error');
-        const progressBarInner = progressWindow.querySelector('#progress-bar-inner');
-        const instanceTable = progressWindow.querySelector('#instance-table');
 
         const instanceStats = {};
         lanraragiInstances.forEach(baseUrl => {
             instanceStats[baseUrl] = { found: 0, query: 0, error: 0 };
         });
 
-        function renderInstanceTable() {
-            let html = '';
-            for (const baseUrl in instanceStats) {
-                const s = instanceStats[baseUrl];
-                const host = new URL(baseUrl).hostname;
-                let icon = '⏳';
-                if (s.query > 0) {
-                    icon = s.error === s.query ? '⚠️' : '✅';
-                }
-                html += `<div>${host} ${icon} <span style="float:right">${s.found}/${s.query}</span></div>`;
-            }
-            instanceTable.innerHTML = html;
-        }
-        renderInstanceTable();
-
         let existsCount = 0;
         let errorCount = 0;
         let checkedCount = 0;
         const startedAt = Date.now();
 
+        function renderStatus(final) {
+            if (final) {
+                const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+                ui.text.textContent = `本地库检查完成（${totalSec}s）`;
+                ui.fill.style.width = '100%';
+                ui.fill.style.background = '#6b8f47';
+            } else {
+                const elapsed = Math.max(1, Date.now() - startedAt);
+                const rate = (checkedCount / (elapsed / 1000)).toFixed(1);
+                ui.text.textContent = `本地库检查中… ${checkedCount}/${hrefs.length}（${rate}/s）`;
+                ui.fill.style.width = `${((checkedCount / hrefs.length) * 100).toFixed(1)}%`;
+            }
+            ui.found.textContent = `已入库 ${existsCount}/${hrefs.length}`;
+            if (errorCount > 0) {
+                ui.error.style.display = '';
+                ui.error.textContent = `失败 ${errorCount}`;
+            }
+            // 每个实例的明细放进悬浮提示，状态栏保持精简
+            ui.bar.title = Object.keys(instanceStats).map(baseUrl => {
+                const s = instanceStats[baseUrl];
+                return `${new URL(baseUrl).hostname}: 命中 ${s.found}/${s.query}${s.error ? `，失败 ${s.error}` : ''}`;
+            }).join('\n');
+            if (existsCount > 0) ui.toggle.style.display = '';
+        }
+
         // 不做分片、不限并发：所有画廊一次性投递，全部请求同时发出。
         // UI 更新用 rAF 节流，避免上百次同步重排。
         let rafPending = false;
+        let finished = false;
         function scheduleRender() {
-            if (rafPending) return;
+            if (rafPending || finished) return;
             rafPending = true;
             requestAnimationFrame(() => {
                 rafPending = false;
-                const elapsed = Math.max(1, Date.now() - startedAt);
-                const rate = (checkedCount / (elapsed / 1000)).toFixed(1);
-                progressText.textContent = `已检查 ${checkedCount} / ${hrefs.length}（${rate}/s）`;
-                progressFound.textContent = `已存在：${existsCount}`;
-                if (errorCount > 0) {
-                    progressError.style.display = 'block';
-                    progressError.textContent = `查询失败：${errorCount}`;
-                }
-                progressBarInner.style.width = `${((checkedCount / hrefs.length) * 100).toFixed(1)}%`;
-                renderInstanceTable();
+                // 结束时可能还挂着一帧待渲染，别让它把"完成"状态覆盖回"检查中"
+                if (finished) return;
+                renderStatus(false);
             });
         }
 
@@ -1184,24 +1210,23 @@
 
             if (anyFound) {
                 existsCount++;
-                div.style.backgroundColor = 'rgba(255,255,0,0.3)';
-                div.style.outline = '2px solid rgba(241,196,15,0.8)';
+                // 柔和暖色底 + 左侧金色强调条，取代原来刺眼的亮黄背景与描边，
+                // 既贴合 EH 的米色系，又能一眼扫出已在库的画廊。
+                div.style.backgroundColor = '#F6E7B8';
+                div.style.boxShadow = 'inset 3px 0 0 #C8A24B';
                 hiddenDivs.add(div);
                 if (hideExistingGalleries) div.style.display = 'none';
             } else if (results.every(r => r.state === STATE.ERROR)) {
                 errorCount++;
-                div.style.outline = '2px solid rgba(230,126,34,0.8)';
+                div.style.boxShadow = 'inset 3px 0 0 #b5651d';
             }
 
             checkedCount++;
             scheduleRender();
         }));
 
-        const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-        progressWindow.querySelector('b').textContent = `✅ 查询完成（${totalSec}s）`;
-        progressBarInner.style.background = '#28a745';
-        progressBarInner.style.width = '100%';
-        renderInstanceTable();
+        finished = true;
+        renderStatus(true);
     }
 
     // ==============================================
